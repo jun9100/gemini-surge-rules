@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -33,10 +35,30 @@ class ParseV2flyTests(unittest.TestCase):
                 ("DOMAIN-SUFFIX", "gemini.google.com", ()),
                 ("DOMAIN-SUFFIX", "deepmind.google", ()),
                 ("DOMAIN", "robinfrontend-pa.googleapis.com", ()),
-                ("DOMAIN-KEYWORD", "alkalimakersuite", ()),
             ],
         )
         self.assertTrue(any("regexp" in w for w in warnings))
+        self.assertTrue(any("keyword" in w for w in warnings))
+
+    def test_blocks_upstream_keyword_bypasses(self) -> None:
+        sample = """
+        keyword:google.com
+        keyword:googleapis.com
+        keyword:.google
+        keyword:goog
+        keyword:a
+        gemini.google
+        """
+        warnings: list[str] = []
+        rules = sgr.parse_v2fly_content(sample, warnings=warnings)
+        self.assertEqual(rules, [("DOMAIN-SUFFIX", "gemini.google", ())])
+        self.assertEqual(len(warnings), 5)
+
+    def test_denylists_broad_keywords_in_surge_ruleset(self) -> None:
+        for bad_kw in ("google.com", ".google", "goog", "a", "mygoogleapp"):
+            bad = sgr.HEADER + f"DOMAIN-KEYWORD,{bad_kw}\n"
+            errors = sgr.validate_ruleset_text(bad, required_hosts=())
+            self.assertTrue(errors, f"expected {bad_kw!r} to be rejected")
 
     def test_denylists_broad_domains_and_keywords(self) -> None:
         sample = """
@@ -129,6 +151,40 @@ class DeduplicateAndValidateTests(unittest.TestCase):
         bad = sgr.HEADER + "DOMAIN-SUFFIX,.google.com\n"
         errors = sgr.validate_ruleset_text(bad, required_hosts=())
         self.assertGreaterEqual(len(errors), 1)
+
+    def test_rejects_ipv4_literal_invalid_cidr_wildcard_and_wrong_flag(self) -> None:
+        samples = [
+            "DOMAIN,1.2.3.4\n",
+            "IP-CIDR,999.999.999.999/99\n",
+            "IP-CIDR6,::::/999\n",
+            "DOMAIN-WILDCARD,*.google.com\n",
+            "DOMAIN-SUFFIX,gemini.google,no-resolve\n",
+            "IP-CIDR,1.1.1.1/32,extended-matching\n",
+            "DOMAIN-SUFFIX,gemini.google,pre-matching\n",
+        ]
+        for line in samples:
+            errors = sgr.validate_ruleset_text(sgr.HEADER + line, required_hosts=())
+            self.assertTrue(errors, f"expected rejection for: {line.strip()}")
+
+        # Domain containing the substring "pre-matching" should not false-positive
+        ok = sgr.parse_surge_ruleset("DOMAIN-SUFFIX,pre-matching.example.com\n")
+        self.assertEqual(ok[1], [])
+
+    def test_fetch_upstream_guards_name_and_size(self) -> None:
+        for bad_name in (".", "..", "../google", "google"):
+            with self.assertRaises(ValueError):
+                sgr.fetch_upstream(bad_name)
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=FakeResp(b"x" * 20)):
+            with self.assertRaises(ValueError):
+                sgr.fetch_upstream("google-deepmind", max_bytes=10)
 
     def test_sync_rules_roundtrip_with_temp_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
