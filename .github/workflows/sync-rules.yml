@@ -1,0 +1,73 @@
+name: sync-rules
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-rules-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate Gemini.list offline
+        run: python3 scripts/sync_gemini_rules.py --check
+
+  sync:
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync Gemini.list from upstream
+        run: python3 scripts/sync_gemini_rules.py
+
+      - name: Run unit tests after sync
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate updated Gemini.list
+        run: python3 scripts/sync_gemini_rules.py --check
+
+      - name: Commit and push if changed
+        run: |
+          if git diff --quiet -- Gemini.list; then
+            echo "Gemini.list is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Gemini.list
+          git commit -m "chore(rules): sync Gemini.list from upstream"
+          git push origin HEAD:main
